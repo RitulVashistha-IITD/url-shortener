@@ -2,10 +2,11 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, HttpUrl
-from sqlalchemy import update
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import base62, cache
@@ -75,13 +76,50 @@ def health():
     return {"status": "ok"}
 
 
-@app.post("/urls", status_code=201, dependencies=[Depends(rate_limit_create)])
-def create_url(body: CreateRequest, db: Session = Depends(get_db)):
-    row = Url(original_url=str(body.url))
-    db.add(row)
-    db.commit()
+def url_payload(row: Url) -> dict:
     code = base62.encode(row.id)
     return {"code": code, "short_url": f"/{code}", "original_url": row.original_url}
+
+
+@app.post("/urls", status_code=201, dependencies=[Depends(rate_limit_create)])
+def create_url(
+    body: CreateRequest,
+    response: Response,
+    idempotency_key: str | None = Header(default=None, max_length=255),
+    db: Session = Depends(get_db),
+):
+    original = str(body.url)
+    key = idempotency_key or None  # treat an empty header as "no key"
+
+    def replay(row: Url) -> dict:
+        if row.original_url != original:
+            raise HTTPException(
+                status_code=422,
+                detail="Idempotency-Key was already used with a different URL",
+            )
+        response.status_code = 200  # 200 = "already created", 201 = "created now"
+        return url_payload(row)
+
+    if key:
+        existing = db.scalar(select(Url).where(Url.idempotency_key == key))
+        if existing:
+            return replay(existing)
+
+    row = Url(original_url=original, idempotency_key=key)
+    db.add(row)
+    try:
+        db.commit()
+    except IntegrityError:
+        # Two requests with the same key arrived at the same instant and
+        # the other one won. Fetch its row and replay it.
+        db.rollback()
+        if not key:
+            raise
+        existing = db.scalar(select(Url).where(Url.idempotency_key == key))
+        if existing is None:
+            raise
+        return replay(existing)
+    return url_payload(row)
 
 
 @app.get("/urls/{code}/stats")

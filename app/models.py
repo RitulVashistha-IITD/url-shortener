@@ -12,3 +12,6 @@ class Url(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
     )
+    idempotency_key: Mapped[str | None] = mapped_column(
+        Text, unique=True, nullable=True
+    )
