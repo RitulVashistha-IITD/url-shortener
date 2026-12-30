@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
@@ -6,17 +8,39 @@ from pydantic import BaseModel, HttpUrl
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
-from app import base62
+from app import base62, cache
 from app.db import Base, SessionLocal, engine
 from app.models import Url
 
 MAX_CODE_LEN = 10  # 62**10 still fits in a Postgres BIGINT
+FLUSH_INTERVAL = 5  # seconds between click syncs to Postgres
+
+log = logging.getLogger("shortener")
+
+
+async def flush_loop():
+    while True:
+        await asyncio.sleep(FLUSH_INTERVAL)
+        try:
+            await asyncio.to_thread(cache.flush_clicks)
+        except Exception:
+            log.exception("click flush failed")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(engine)  # create tables on startup
+    task = asyncio.create_task(flush_loop())
     yield
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    try:
+        await asyncio.to_thread(cache.flush_clicks)  # final sync on shutdown
+    except Exception:
+        log.exception("final click flush failed")
 
 
 app = FastAPI(title="URL Shortener", lifespan=lifespan)
@@ -67,21 +91,29 @@ def stats(code: str, db: Session = Depends(get_db)):
     return {
         "code": code,
         "original_url": row.original_url,
-        "clicks": row.clicks,
+        "clicks": row.clicks + cache.pending_clicks(code),  # Postgres + not-yet-synced
         "created_at": row.created_at,
     }
 
 
 @app.get("/{code}")
 def redirect(code: str, db: Session = Depends(get_db)):
-    url_id = code_to_id(code)
+    code_to_id(code)  # validate first, so garbage codes never reach Redis
+
+    cached = cache.get_url(code)
+    if cached:  # cache hit: no database work at all
+        cache.incr_clicks(code)
+        return RedirectResponse(cached, status_code=307)
+
+    # cache miss: read Postgres (and count the click there), then fill the cache
     original = db.execute(
         update(Url)
-        .where(Url.id == url_id)
+        .where(Url.id == code_to_id(code))
         .values(clicks=Url.clicks + 1)
         .returning(Url.original_url)
     ).scalar_one_or_none()
     if original is None:
         raise HTTPException(status_code=404, detail="Not found")
     db.commit()
+    cache.set_url(code, original)
     return RedirectResponse(original, status_code=307)
