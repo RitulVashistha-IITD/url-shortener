@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app import base62, cache
 from app.db import Base, SessionLocal, engine
 from app.models import Url
+from app.ratelimit import rate_limit_create
 
 MAX_CODE_LEN = 10  # 62**10 still fits in a Postgres BIGINT
 FLUSH_INTERVAL = 5  # seconds between click syncs to Postgres
@@ -74,7 +75,7 @@ def health():
     return {"status": "ok"}
 
 
-@app.post("/urls", status_code=201)
+@app.post("/urls", status_code=201, dependencies=[Depends(rate_limit_create)])
 def create_url(body: CreateRequest, db: Session = Depends(get_db)):
     row = Url(original_url=str(body.url))
     db.add(row)
