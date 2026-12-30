@@ -1,15 +1,17 @@
 import asyncio
 import logging
+import time
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel, HttpUrl
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import base62, cache
+from app import base62, cache, metrics
 from app.db import Base, SessionLocal, engine
 from app.models import Url
 from app.ratelimit import rate_limit_create
@@ -71,14 +73,35 @@ def code_to_id(code: str) -> int:
     return url_id
 
 
+def url_payload(row: Url) -> dict:
+    code = base62.encode(row.id)
+    return {"code": code, "short_url": f"/{code}", "original_url": row.original_url}
+
+
 @app.get("/health")
 def health():
     return {"status": "ok"}
 
 
-def url_payload(row: Url) -> dict:
-    code = base62.encode(row.id)
-    return {"code": code, "short_url": f"/{code}", "original_url": row.original_url}
+@app.middleware("http")
+async def track_metrics(request: Request, call_next):
+    start = time.perf_counter()
+    status = 500
+    try:
+        response = await call_next(request)
+        status = response.status_code
+        return response
+    finally:
+        route = request.scope.get("route")
+        path = route.path if route else "unmatched"
+        if path != "/metrics":
+            metrics.HTTP_REQUESTS.labels(request.method, path, str(status)).inc()
+            metrics.HTTP_LATENCY.labels(path).observe(time.perf_counter() - start)
+
+
+@app.get("/metrics", include_in_schema=False)
+def prometheus_metrics():
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.post("/urls", status_code=201, dependencies=[Depends(rate_limit_create)])
@@ -141,9 +164,11 @@ def redirect(code: str, db: Session = Depends(get_db)):
 
     cached = cache.get_url(code)
     if cached:  # cache hit: no database work at all
+        metrics.CACHE_LOOKUPS.labels("hit").inc()
         cache.incr_clicks(code)
         return RedirectResponse(cached, status_code=307)
 
+    metrics.CACHE_LOOKUPS.labels("miss").inc()
     # cache miss: read Postgres (and count the click there), then fill the cache
     original = db.execute(
         update(Url)

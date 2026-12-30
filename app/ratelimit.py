@@ -3,7 +3,7 @@ import os
 import redis
 from fastapi import HTTPException, Request
 
-from app import cache
+from app import cache, metrics
 
 CAPACITY = int(os.getenv("RATE_LIMIT_CAPACITY", "10"))  # max burst
 REFILL_PER_SEC = float(os.getenv("RATE_LIMIT_REFILL_PER_SEC", "1"))  # sustained rate
@@ -56,6 +56,7 @@ def rate_limit_create(request: Request):
     ip = request.client.host if request.client else "unknown"
     allowed, retry_after = take_token(f"create:{ip}", CAPACITY, REFILL_PER_SEC)
     if not allowed:
+        metrics.RATE_LIMITED.inc()
         raise HTTPException(
             status_code=429,
             detail="Too many requests",
