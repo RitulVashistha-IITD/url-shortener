@@ -43,3 +43,11 @@ def test_redirect_works_when_redis_is_down(client, monkeypatch):
     r = client.get(f"/{code}", follow_redirects=False)
     assert r.status_code == 307
     assert client.get(f"/urls/{code}/stats").json()["clicks"] == 1
+
+def test_cache_can_be_disabled(client, monkeypatch):
+    code = make(client)
+    monkeypatch.setattr(cache, "CACHE_ENABLED", False)
+    for _ in range(3):
+        client.get(f"/{code}", follow_redirects=False)
+    assert cache.r.get(f"url:{code}") is None  # nothing was cached
+    assert db_clicks(code) == 3  # every click went to Postgres

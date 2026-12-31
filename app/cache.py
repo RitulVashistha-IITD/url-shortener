@@ -11,6 +11,9 @@ from app.models import Url
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 CACHE_TTL = 3600  # seconds
+# Set CACHE_ENABLED=false to run the app without the cache (used for benchmarking)
+CACHE_ENABLED = os.getenv("CACHE_ENABLED", "true").lower() != "false"
+
 
 def make_client(url: str) -> redis.Redis:
     # Short timeouts and zero retries: if Redis is down we fail fast and
@@ -26,7 +29,10 @@ def make_client(url: str) -> redis.Redis:
 
 r = make_client(REDIS_URL)
 
+
 def get_url(code: str) -> str | None:
+    if not CACHE_ENABLED:
+        return None
     try:
         return r.get(f"url:{code}")
     except redis.RedisError:
@@ -34,6 +40,8 @@ def get_url(code: str) -> str | None:
 
 
 def set_url(code: str, url: str) -> None:
+    if not CACHE_ENABLED:
+        return
     try:
         r.set(f"url:{code}", url, ex=CACHE_TTL)
     except redis.RedisError:
@@ -41,6 +49,8 @@ def set_url(code: str, url: str) -> None:
 
 
 def incr_clicks(code: str) -> None:
+    if not CACHE_ENABLED:
+        return
     try:
         r.incr(f"clicks:{code}")
     except redis.RedisError:
